@@ -93,6 +93,7 @@ export const Keys = {
 	right: "\x1b[C",
 	enter: "\r",
 	escape: "\x1b",
+	ctrlC: "\x03",
 	ctrlR: "\x12",
 	ctrlT: "\x14",
 	ctrlW: "\x17",

@@ -56,7 +56,30 @@ describe("the query line", () => {
 		assert.equal(h.modalQuery(), "> hello world");
 	});
 
-	test("edits never reach the draft, and dismissing discards them", async (t) => {
+	test("Escape keeps the edited query, not the selected record, and reopens with it", needsStub, async (t) => {
+		const h = harnessWithPrompts(t, ["squash merge the branch", "squash commits"]);
+		await h.start();
+		h.type("squash");
+		h.press(Keys.left, Keys.ctrlR);
+		await h.loaded();
+		h.type(" merge");
+		await h.waitFor(() => h.modalList().join() === "› squash merge the branch", "results for squash merge");
+		assert.equal(h.modalQuery(), "> squash merge");
+		assert.equal(h.editorText(), "squash");
+		assert.deepEqual(h.editorCursor(), { line: 0, col: 5 });
+
+		h.press(Keys.escape, Keys.enter);
+		await h.flush();
+		assert.deepEqual(h.overlayLines(), []);
+		assert.deepEqual(h.submissions, []);
+		assert.equal(h.editorText(), "squash merge");
+		assert.deepEqual(h.editorCursor(), { line: 0, col: 12 });
+		h.press(Keys.ctrlR);
+		await h.loaded();
+		assert.equal(h.modalQuery(), "> squash merge");
+	});
+
+	test("Ctrl+C discards edits and reopens at the original draft", async (t) => {
 		const h = harnessWithPrompts(t, ["one"]);
 		await h.start();
 		h.type("draft");
@@ -67,10 +90,11 @@ describe("the query line", () => {
 		await h.loaded();
 		h.type(" more");
 		assert.equal(h.modalQuery(), "> draft more");
-		h.press(Keys.escape);
+		h.press(Keys.ctrlC, Keys.enter);
 		await h.flush();
 
 		assert.deepEqual({ text: h.editorText(), cursor: h.editorCursor() }, before);
+		assert.deepEqual(h.submissions, []);
 		h.press(Keys.ctrlR);
 		await h.loaded();
 		assert.equal(h.modalQuery(), "> draft");
@@ -256,16 +280,20 @@ for (const matcher of MATCHERS) {
 		test(`${name}'s no-match status shows that nothing matched, and Enter then does nothing`, needsStub, async (t) => {
 			const h = harnessFor(t, ["one"]);
 			await h.start();
-			h.type("zzz");
+			h.type("zz");
 
-			h.press(Keys.ctrlR);
+			h.press(Keys.ctrlR, "z");
 			await h.waitFor(() => h.matcherCalls().length === 1 && !h.modalList().includes("Searching…"), "the search");
 
 			assert.deepEqual(h.modalList(), ["No matches"]);
 			h.press(Keys.enter);
 			await h.flush();
 			assert.equal(h.modalQuery(), "> zzz");
+			assert.equal(h.editorText(), "zz");
+			h.press(Keys.escape);
+			await h.flush();
 			assert.equal(h.editorText(), "zzz");
+			assert.deepEqual(h.submissions, []);
 		});
 
 		test(`a missing ${name} is reported, and clearing the query still browses newest first`, async (t) => {
@@ -285,15 +313,19 @@ for (const matcher of MATCHERS) {
 		test(`a failing ${name} is reported with its exit status and first line of error output`, needsStub, async (t) => {
 			const h = harnessFor(t, ["one"], { stubMatcher: { responses: [{ exitCode: 2, stderr: matcher.stderr }] } });
 			await h.start();
-			h.type("one");
+			h.type("on");
 
-			h.press(Keys.ctrlR);
+			h.press(Keys.ctrlR, "e");
 			await h.waitFor(() => h.modalList()[0]?.startsWith("Search failed") ?? false, "the failure");
 
 			assert.deepEqual(h.modalList(120), [
 				`Search failed: ${name} exited with status 2: ${matcher.firstStderrLine}`,
 				"Clear the query to browse recent prompts",
 			]);
+			h.press(Keys.escape);
+			await h.flush();
+			assert.equal(h.editorText(), "one");
+			assert.deepEqual(h.submissions, []);
 		});
 	});
 }
@@ -360,21 +392,21 @@ describe("searching as you type", () => {
 		);
 	});
 
-	test("dismissing the modal kills a running matcher", needsStub, async (t) => {
+	test("Ctrl+C kills a running matcher and discards the pending query", needsStub, async (t) => {
 		const h = harnessWithPrompts(t, ["apple"], { stubMatcher: { responses: [{ output: ["apple"], delayMs: 500 }] } });
 		await h.start();
 		h.type("apple");
-		h.press(Keys.ctrlR);
+		h.press(Keys.ctrlR, "s");
 		await h.waitFor(() => h.matcherCalls().length === 1, "the run to start");
 
-		h.press(Keys.escape);
+		h.press(Keys.ctrlC);
 		await new Promise((resolve) => setTimeout(resolve, 700));
 
 		assert.equal(h.matcherCalls()[0]?.finished, false);
 		assert.equal(h.editorText(), "apple");
 	});
 
-	test("dismissing the modal before the debounce ends starts no matcher", needsStub, async (t) => {
+	test("Escape before the debounce ends keeps the query without starting a matcher", needsStub, async (t) => {
 		const h = harnessWithPrompts(t, ["apple"]);
 		await h.start();
 		h.press(Keys.ctrlR);
@@ -382,6 +414,7 @@ describe("searching as you type", () => {
 
 		h.press("a", Keys.escape);
 		await settle();
+		assert.equal(h.editorText(), "a");
 
 		assert.deepEqual(h.matcherCalls(), []);
 	});

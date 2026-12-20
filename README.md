@@ -1,6 +1,6 @@
 # pi-history
 
-Recall and search previous prompts in a [Pi](https://pi.dev) overlay. Your draft stays untouched until you confirm a prompt, and recalling never submits it.
+Search previous prompts in a [Pi](https://pi.dev) overlay. Recall a prompt, keep your search as a draft, or return to what you were writing. Nothing is submitted.
 
 Runs in Pi’s interactive TUI on Linux and macOS. See [`peerDependencies` in package.json](./package.json) for the minimum supported Pi version. Pi loads the TypeScript source directly; no build is needed.
 
@@ -29,12 +29,17 @@ Inside the modal:
 | Type | Edit the search query without changing the draft. |
 | Up / Down | Move toward older / newer prompts, or lower / higher ranked matches. |
 | Ctrl+R | Switch between repo and global scope, keeping the query. |
-| Enter | Replace the whole draft with the selection, with the cursor at the end. Nothing is submitted. |
-| Escape | Close history, preserving the draft, cursor and collapsed pastes. |
+| Enter | Recall the selected history record. |
+| Escape | Return to the input bar with the edited query. |
+| Ctrl+C | Discard query edits and restore the original draft exactly. |
 
-These are the defaults: opening and scope switching use the configured `searchKey`; navigation, confirmation and cancellation follow Pi's `tui.select.*` bindings. The modal shows the active keys.
+**None of these actions submits a prompt.** Enter replaces the whole draft with the selection. For a single-line draft, Escape keeps your edits exactly, including spaces and matcher syntax, even if there are no matches. Clear the query and press Escape to clear the draft. The cursor goes to the end of any replacement.
 
-The query starts with your draft; multi-line drafts become a single line. An empty or whitespace-only query lists newest prompts first. Searches rank by match quality, then recency, using the matcher's syntax: multiple terms, `'exact`, `^prefix`, `suffix$`, `!negation` and `a | b`. This syntax applies to the starting draft too. The best candidate starts selected at the bottom of the list.
+The query starts with your draft. A whitespace-only draft starts with an empty query. If the query ends as it started, Escape preserves the original text and cursor. For **multi-line drafts and collapsed pastes**, the query flattens line breaks and expands pastes for searching. Escape always preserves those drafts and their cursors, even after query edits. Ctrl+C preserves the original draft and cursor in every case.
+
+These are the defaults. Opening and scope switching use the configured `searchKey`; list actions follow Pi's `tui.select.*` bindings. Escape keeps edits only when bound to `tui.select.cancel`. Other keys bound to that action discard them. The modal shows the active keys.
+
+An empty or whitespace-only query lists newest prompts first. Searches rank by match quality, then recency, using the matcher's syntax: multiple terms, `'exact`, `^prefix`, `suffix$`, `!negation` and `a | b`. This syntax applies to the starting draft too. The best candidate starts selected at the bottom of the list.
 
 Each unique prompt appears once, at its most recent use, up to the configured limit. Multi-line prompts use `↵` in the list; the preview preserves their lines and shows the last-used time and directory. Skill invocations are recalled as `/skill:name arguments`, not expanded instructions, so submitting one runs the current skill.
 

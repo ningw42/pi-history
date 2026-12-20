@@ -351,7 +351,7 @@ describe("switching scope", () => {
 		assert.deepEqual(h.modalList(), ["  app one", "› app two"]);
 	});
 
-	test("dismissing after switches and query edits leaves the draft and cursor exactly as they were", async (t) => {
+	test("Ctrl+C after switches and query edits leaves the draft and cursor exactly as they were", async (t) => {
 		const h = twoRepositories(t);
 		await h.start();
 		h.type("first line");
@@ -367,7 +367,7 @@ describe("switching scope", () => {
 		h.type("app");
 		h.press(Keys.ctrlR, Keys.ctrlR);
 		await h.loaded();
-		h.press(Keys.escape);
+		h.press(Keys.ctrlC);
 		await h.flush();
 
 		assert.deepEqual(h.overlayLines(), []);
@@ -438,20 +438,37 @@ describe("switching scope", () => {
 		assert.deepEqual(h.submissions, []);
 	});
 
-	test("a search key the terminal sends as Escape (Ctrl+[ without the Kitty protocol) keeps dismissing", async (t) => {
-		const h = twoRepositories(t);
+	test("a search key sent as Escape (legacy Ctrl+[) keeps the query instead of switching scope", async (t) => {
+		const h = twoRepositories(t, { keybindings: { "tui.select.cancel": ["escape", "ctrl+[", "ctrl+c"] } });
 		h.writeConfig({ searchKey: "ctrl+[" });
 		await h.start();
 		h.type("draft");
 		h.press(Keys.escape); // what a terminal without the Kitty protocol sends for Ctrl+[
 		await h.loaded();
-		assert.match(h.modalHints().join("  "), /^ctrl\+\[ cancel selection \(scope switch unavailable\) {2}/);
+		assert.match(h.modalHints().join("  "), /^ctrl\+\[ keep query \(scope switch unavailable\) {2}/);
+		assert.match(h.modalHints().join("  "), /escape keep query {2}ctrl\+c cancel$/);
 		assert.equal(h.notifications.length, 1);
 		assert.match(h.notifications[0]?.message ?? "", /search key "ctrl\+\[" also acts as tui\.select\.cancel \(Cancel selection\)/);
 
-		h.press(Keys.escape);
+		h.press("!", Keys.escape);
 		await h.flush();
 
+		assert.deepEqual(h.overlayLines(), []);
+		assert.equal(h.editorText(), "draft!");
+	});
+
+	test("when the terminal distinguishes Ctrl+[ from Escape, the rebound key still discards edits", async (t) => {
+		const h = twoRepositories(t, { keybindings: { "tui.select.cancel": ["escape", "ctrl+[", "ctrl+c"] } });
+		h.writeConfig({ searchKey: "ctrl+[" });
+		await h.start();
+		h.type("draft");
+		const ctrlBracket = "\x1b[91;5u";
+		h.press(ctrlBracket);
+		await h.loaded();
+		assert.match(h.modalHints().join("  "), /escape keep query {2}ctrl\+\[ cancel$/);
+
+		h.press("!", ctrlBracket);
+		await h.flush();
 		assert.deepEqual(h.overlayLines(), []);
 		assert.equal(h.editorText(), "draft");
 	});
@@ -583,6 +600,6 @@ describe("the scope indicator", () => {
 		await h.loaded();
 
 		assert.equal(h.modalTitle(16), "╭── History… ──╮");
-		assert.equal(h.modalHints(16).join(" "), "ctrl+r switch to repo ↑↓ navigate enter confirm escape cancel");
+		assert.equal(h.modalHints(16).join(" "), "ctrl+r switch to repo ↑↓ navigate enter recall escape keep query ctrl+c cancel");
 	});
 });
