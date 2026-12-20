@@ -14,7 +14,20 @@ for (const matcher of ["fzf", "sk"] as const) {
 		await pi.waitFor((screen) => screen.includes("older prompt!"));
 	});
 
-	test(`${matcher}: Ctrl+R searches the draft, toggles scope, and Escape preserves the cursor`, async (t) => {
+	test(`${matcher}: Escape keeps the query instead of the selection and resumes typing at the end`, async (t) => {
+		const pi = await launchPi(t, { matcher });
+		pi.text("newest");
+		pi.key("Left", "Left", "C-r");
+		await pi.waitFor((screen) => screen.includes("History · repo") && screen.includes("> newest"));
+		pi.text(" pro");
+		await pi.waitFor((screen) => screen.includes("> newest pro") && screen.includes("› newest prompt"));
+		pi.key("Escape");
+		await pi.waitFor((screen) => !screen.includes("History ·") && screen.includes("newest pro"));
+		pi.text("!");
+		await pi.waitFor((screen) => screen.includes("newest pro!"));
+	});
+
+	test(`${matcher}: Ctrl+R toggles scope and Ctrl+C restores the original draft and cursor`, async (t) => {
 		const pi = await launchPi(t, { matcher });
 		pi.text("newest");
 		const draft = await pi.waitFor((screen) => screen.split("\n").some((line) => line.trim() === "newest"));
@@ -30,7 +43,7 @@ for (const matcher of ["fzf", "sk"] as const) {
 		await pi.waitFor((screen) => screen.includes("History · global") && screen.includes("newest elsewhere") && screen.includes("> newest"));
 		pi.text(" query-only");
 		await pi.waitFor((screen) => screen.includes("No matches"));
-		pi.key("Escape");
+		pi.key("C-c");
 		await pi.waitFor((screen) => !screen.includes("History ·") && screen.includes("newest") && pi.cursor() === cursor);
 		pi.text("X");
 		await pi.waitFor((screen) => screen.includes("neweXst"));

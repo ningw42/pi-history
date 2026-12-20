@@ -46,7 +46,7 @@ describe("the modal's layout", () => {
 		assert.equal(lines[0], "╭── History · repo ────╮");
 		assert.ok(lines[3]?.startsWith("├── 2026-11-01"));
 		assert.ok(lines.slice(10, -1).every((line) => line.startsWith("│   ") && line.endsWith("   │")));
-		assert.equal(lines.at(-1), "╰── escape cancel ─────╯");
+		assert.equal(lines.at(-1), "╰── ctrl+c cancel ─────╯");
 		assert.ok(lines.every((line) => visibleWidth(line) === 24));
 
 		h.type("abcdefghijklmnopq");
@@ -101,8 +101,8 @@ describe("the modal's layout", () => {
 			"├──────────────────────────────────────┤",
 			"│ >                                    │",
 			"│   ctrl+r switch to global            │",
-			"│   ↑↓ navigate  enter confirm         │",
-			"╰── escape cancel ─────────────────────╯",
+			"│   ↑↓ navigate  enter recall          │",
+			"╰── escape keep query  ctrl+c cancel ──╯",
 		]);
 	});
 });
@@ -225,14 +225,15 @@ describe("a resized terminal", () => {
 		await h.waitFor(() => h.modalList().length === 10, "the results for prompt");
 		h.press(Keys.up, Keys.up); // the third best: "prompt 2"
 
-		// 74 columns fit the key hints on the bottom edge; at 60 they take a row more, at 40 two.
+		// With only eight rows there is room for one compact line of hints.
 		for (const [rows, width] of [[12, 80], [11, 80], [10, 80], [9, 80], [8, 74], [9, 73], [9, 60], [10, 40], [40, 80]] as const) {
 			h.resize(rows);
 			const lines = h.overlayLines(width);
 			const where = `${rows} rows, ${width} columns:\n${lines.join("\n")}`;
 			assert.ok(lines.length <= Math.floor(rows * 0.8), where);
 			assert.equal(h.modalQuery(width), "> prompt", where);
-			assert.match(h.modalHints(width).join("  "), /^ctrl\+r switch to global {2}↑↓ navigate {2}enter confirm {2}escape cancel$/, where);
+			const hints = h.modalHints(width).join("  ");
+			assert.match(hints, /^ctrl\+r (switch to )?global {2}↑↓ nav(igate)? {2}enter recall {2}esc(ape)? keep query {2}ctrl\+c cancel$/, where);
 			assert.ok(h.modalList(width).includes("› prompt 2 ↵ second line"), where);
 		}
 		assert.equal(h.modalList().length, 10);
@@ -241,22 +242,22 @@ describe("a resized terminal", () => {
 });
 
 describe("the key hints", () => {
-	test("name the scope the search key switches to, then navigating, confirming and cancelling", async (t) => {
+	test("name the next scope, navigation and all three ways to leave history", async (t) => {
 		const h = useHarness(t);
 		await h.start();
 		await pressSearchKey(h);
-		assert.match(h.modalHint(100) ?? "", /^╰── ctrl\+r switch to global {2}↑↓ navigate {2}enter confirm {2}escape cancel ─+╯$/);
+		assert.match(h.modalHint(100) ?? "", /^╰── ctrl\+r switch to global {2}↑↓ navigate {2}enter recall {2}escape keep query {2}ctrl\+c cancel ─+╯$/);
 
 		await pressSearchKey(h); // inside the modal: switches to global scope
 
-		assert.match(h.modalHint(100) ?? "", /^╰── ctrl\+r switch to repo {2}↑↓ navigate {2}enter confirm {2}escape cancel ─+╯$/);
+		assert.match(h.modalHint(100) ?? "", /^╰── ctrl\+r switch to repo {2}↑↓ navigate {2}enter recall {2}escape keep query {2}ctrl\+c cancel ─+╯$/);
 	});
 
 	test("name the keys Pi's keybindings give confirming, cancelling and navigating", async (t) => {
 		const h = useHarness(t, {
 			keybindings: {
 				"tui.select.confirm": "ctrl+o",
-				"tui.select.cancel": ["ctrl+g", "escape"],
+				"tui.select.cancel": ["ctrl+g", "esc"],
 				"tui.select.up": "ctrl+k",
 				"tui.select.down": "ctrl+j",
 			},
@@ -264,15 +265,24 @@ describe("the key hints", () => {
 		await h.start();
 		await pressSearchKey(h);
 
-		assert.match(h.modalHint(100) ?? "", /^╰── ctrl\+r switch to global {2}ctrl\+k\/ctrl\+j navigate {2}ctrl\+o confirm {2}ctrl\+g cancel ─+╯$/);
+		assert.match(h.modalHint(120) ?? "", /^╰── ctrl\+r switch to global {2}ctrl\+k\/ctrl\+j navigate {2}ctrl\+o recall {2}esc keep query {2}ctrl\+g cancel ─+╯$/);
 	});
 
 	test("leave out a key that Pi's keybindings unbind", async (t) => {
-		const h = useHarness(t, { keybindings: { "tui.select.confirm": [], "tui.select.up": [] } });
+		const h = useHarness(t, { keybindings: { "tui.select.confirm": [], "tui.select.up": [], "tui.select.cancel": [] } });
 		await h.start();
 		await pressSearchKey(h);
 
-		assert.match(h.modalHint(100) ?? "", /^╰── ctrl\+r switch to global {2}↓ navigate {2}escape cancel ─+╯$/);
+		assert.match(h.modalHint(100) ?? "", /^╰── ctrl\+r switch to global {2}↓ navigate ─+╯$/);
+	});
+
+	test("do not offer to keep the query over a multi-line draft", async (t) => {
+		const h = useHarness(t);
+		await h.start();
+		h.press("a", "\n", "b");
+		await pressSearchKey(h);
+
+		assert.match(h.modalHints().join("  "), /escape keep draft {2}ctrl\+c cancel$/);
 	});
 
 	test("wrap onto rows of their own when the bottom edge is too narrow, keeping every action", async (t) => {
@@ -280,15 +290,26 @@ describe("the key hints", () => {
 		await h.start();
 		await pressSearchKey(h);
 
-		assert.deepEqual(h.modalHints(74), ["ctrl+r switch to global  ↑↓ navigate  enter confirm  escape cancel"]);
-		assert.deepEqual(h.modalHints(73), ["ctrl+r switch to global  ↑↓ navigate  enter confirm", "escape cancel"]);
-		assert.deepEqual(h.modalHints(60), ["ctrl+r switch to global  ↑↓ navigate  enter confirm", "escape cancel"]);
-		assert.deepEqual(h.modalHints(40), ["ctrl+r switch to global", "↑↓ navigate  enter confirm", "escape cancel"]);
+		assert.deepEqual(h.modalHints(92), ["ctrl+r switch to global  ↑↓ navigate  enter recall  escape keep query  ctrl+c cancel"]);
+		assert.deepEqual(h.modalHints(91), ["ctrl+r switch to global  ↑↓ navigate  enter recall  escape keep query", "ctrl+c cancel"]);
+		assert.deepEqual(h.modalHints(60), ["ctrl+r switch to global  ↑↓ navigate  enter recall", "escape keep query  ctrl+c cancel"]);
+		assert.deepEqual(h.modalHints(40), ["ctrl+r switch to global", "↑↓ navigate  enter recall", "escape keep query  ctrl+c cancel"]);
 		const lines = h.overlayLines(40);
 		assert.deepEqual(
 			lines.map((line) => visibleWidth(line)),
 			lines.map(() => 40),
 		);
+	});
+
+	test("prioritise the three exits when a short terminal cannot fit all the hints", async (t) => {
+		const h = useHarness(t, { terminalRows: 8, keybindings: { "tui.select.cancel": ["ctrl+g", "escape"] } });
+		await h.start();
+		await pressSearchKey(h);
+
+		assert.ok(h.overlayLines(60).length <= 6); // Pi clips after 80% of eight rows
+		assert.deepEqual(h.modalHints(60), ["enter recall  esc keep query  ctrl+g cancel"]);
+		assert.ok(h.overlayLines(40).length <= 6);
+		assert.deepEqual(h.modalHints(40), ["↵ pick  esc query  ctrl+g cancel"]);
 	});
 
 	test("wrap a scope-switch conflict notice and rebound keys whole on a narrow modal", async (t) => {
@@ -298,7 +319,7 @@ describe("the key hints", () => {
 		await h.start();
 		await pressSearchKey(h);
 
-		const full = "ctrl+r move selection up (scope switch unavailable)  ctrl+r/↓ navigate  ctrl+o confirm  ctrl+g cancel";
+		const full = "ctrl+r move selection up (scope switch unavailable)  ctrl+r/↓ navigate  ctrl+o recall  ctrl+g cancel";
 		assert.deepEqual(h.modalHints(120), [full]);
 		for (const width of [60, 40]) {
 			const hints = h.modalHints(width);

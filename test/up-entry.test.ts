@@ -539,7 +539,26 @@ describe("a modal opened with Up", () => {
 		assert.equal(h.editorText(), "   ");
 	});
 
-	test("dismissed, leaves the draft and the cursor at its start as they were", needsStub, async (t) => {
+	test("keeps the edited query after switching scopes", async (t) => {
+		const h = harnessWithPrompts(t, ["recalled"]);
+		await h.start();
+		h.type("squash");
+		h.press(Keys.lineStart, Keys.up);
+		await h.loaded();
+		h.type(" mere");
+		h.press(Keys.left, "g", Keys.ctrlR);
+		await h.loaded();
+		assert.equal(h.modalQuery(), "> squash merge");
+		h.press(Keys.escape);
+		await h.flush();
+
+		assertNoModal(h);
+		h.type("!");
+		assert.equal(h.editorText(), "squash merge!");
+		assert.deepEqual(h.submissions, []);
+	});
+
+	test("Ctrl+C leaves the draft and the cursor at its start as they were", needsStub, async (t) => {
 		const h = harnessWithPrompts(t, ["recalled"]);
 		await h.start();
 		h.type("first line");
@@ -552,7 +571,7 @@ describe("a modal opened with Up", () => {
 		await h.flush();
 		h.press(Keys.clearLine, Keys.up, Keys.ctrlR);
 		await h.loaded();
-		h.press(Keys.escape);
+		h.press(Keys.ctrlC);
 		await h.flush();
 
 		assertNoModal(h);
@@ -593,7 +612,7 @@ describe("a modal opened with Up", () => {
 	const spellings: { searchKey: string; keybindings: KeybindingsConfig; hint: string }[] = [
 		{ searchKey: "shift+ctrl+r", keybindings: { "tui.select.up": ["up", "ctrl+shift+r"] }, hint: "shift+ctrl+r move selection up" },
 		{ searchKey: "Return", keybindings: {}, hint: "Return confirm selection" }, // tui.select.confirm is "enter"
-		{ searchKey: "esc", keybindings: {}, hint: "esc cancel selection" }, // tui.select.cancel is "escape"
+		{ searchKey: "esc", keybindings: {}, hint: "esc keep query" }, // tui.select.cancel is "escape"
 	];
 	for (const { searchKey, keybindings, hint } of spellings) {
 		test(`sees the search key "${searchKey}" in a list keybinding spelled another way, as Pi's key matching does`, async (t) => {
@@ -703,8 +722,9 @@ describe("the input bar's editor", () => {
 		h.press(Keys.up);
 		await settle();
 		assert.deepEqual(h.modalList(), ["Loading history…"]);
-		h.press(Keys.escape);
+		h.press("q", Keys.ctrlC, Keys.enter);
 		await h.flush();
+		assert.equal(h.editorText(), "");
 		h.type("first");
 		h.press("\n");
 		h.type("second");

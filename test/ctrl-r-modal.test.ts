@@ -433,7 +433,51 @@ describe("confirming", () => {
 	});
 });
 
-describe("dismissing", () => {
+describe("leaving history without recalling a record", () => {
+	for (const [draft, query] of [["", "squash"], ["squash", "rebase"], ["squash", ""], ["squash", "  ^fix !merge  "]] as const) {
+		test(`Ctrl+C restores ${JSON.stringify(draft)}; Escape keeps ${JSON.stringify(query)} verbatim`, async (t) => {
+			const h = useHarness(t);
+			await h.start();
+			h.type(draft);
+			h.press(Keys.left);
+			const cursor = h.editorCursor();
+
+			for (const key of [Keys.ctrlC, Keys.escape]) {
+				openToBrowse(h);
+				await h.loaded();
+				h.type(query);
+				h.press(Keys.left, key, Keys.enter);
+				await h.flush();
+				assertNoModal(h);
+				assert.deepEqual(h.submissions, []);
+				assert.equal(h.editorText(), key === Keys.ctrlC ? draft : query);
+				assert.deepEqual(h.editorCursor(), key === Keys.ctrlC ? cursor : { line: 0, col: query.length });
+			}
+			h.type("!");
+			assert.equal(h.editorText(), `${query}!`);
+		});
+	}
+
+	for (const draft of ["squash", "   "]) {
+		test(`Escape preserves the cursor in ${JSON.stringify(draft)} when edits return to the starting query`, async (t) => {
+			const h = useHarness(t);
+			await h.start();
+			h.type(draft);
+			h.press(Keys.left, Keys.ctrlR);
+			await h.loaded();
+			assert.equal(h.modalQuery(), draft === "squash" ? "> squash" : ">");
+			h.type("x");
+			h.press("\x7f", Keys.left, Keys.ctrlR); // backspace, move the query cursor and switch scope
+			await h.loaded();
+			h.press(Keys.escape);
+			await h.flush();
+
+			assertNoModal(h);
+			assert.equal(h.editorText(), draft);
+			assert.deepEqual(h.editorCursor(), { line: 0, col: draft.length - 1 });
+		});
+	}
+
 	test("Escape leaves a multi-line draft and a mid-text cursor exactly as they were", async (t) => {
 		const h = useHarness(t);
 		h.writeSession({ cwd: h.cwd, prompts: [{ text: "recalled", timestamp: minutesAfterT0(1) }] });
@@ -447,46 +491,58 @@ describe("dismissing", () => {
 
 		h.press(Keys.ctrlR);
 		await h.loaded();
-		h.press(Keys.up, Keys.down, Keys.escape);
+		h.press(Keys.clearLine, Keys.up, Keys.down, Keys.escape);
 		await h.flush();
 
 		assertNoModal(h);
 		assert.deepEqual({ text: h.editorText(), cursor: h.editorCursor() }, before);
 	});
 
-	test("Escape leaves a collapsed paste collapsed and its content intact", async (t) => {
+	test("neither exit expands or loses a collapsed single-line paste, but Enter can replace it", async (t) => {
 		const h = useHarness(t);
 		h.writeSession({ cwd: h.cwd, prompts: [{ text: "recalled", timestamp: minutesAfterT0(1) }] });
 		await h.start();
-		const pasted = Array.from({ length: 15 }, (_, i) => `pasted line ${i + 1}`).join("\n");
+		const pasted = "x".repeat(1001);
 		h.type("before ");
 		h.press(`\x1b[200~${pasted}\x1b[201~`);
+		h.press(Keys.lineStart, Keys.right);
 		const before = { text: h.editorText(), cursor: h.editorCursor() };
-		assert.equal(before.text, "before [paste #1 +15 lines]");
+		assert.equal(before.text, "before [paste #1 1001 chars]");
 
-		h.press(Keys.ctrlR);
+		for (const key of [Keys.escape, Keys.ctrlC]) {
+			h.press(Keys.ctrlR);
+			await h.loaded();
+			assert.equal(h.modalQuery(1100), `> before ${pasted}`);
+			h.press(Keys.clearLine, "q", key);
+			await h.flush();
+
+			assertNoModal(h);
+			assert.deepEqual({ text: h.editorText(), cursor: h.editorCursor() }, before);
+			assert.equal(h.editor.getExpandedText?.(), `before ${pasted}`);
+		}
+
+		openToBrowse(h);
 		await h.loaded();
-		h.press(Keys.escape);
+		h.press(Keys.enter);
 		await h.flush();
-
-		assert.deepEqual({ text: h.editorText(), cursor: h.editorCursor() }, before);
-		assert.equal(h.editor.getExpandedText?.(), `before ${pasted}`);
+		assert.equal(h.editorText(), "recalled");
+		assert.deepEqual(h.submissions, []);
 	});
 
-	test("Escape while still loading closes the modal", async (t) => {
+	test("Escape keeps an edit even before the overlay mounts", async (t) => {
 		const h = useHarness(t);
 		h.writeSession({ cwd: h.cwd, prompts: [{ text: "recalled", timestamp: minutesAfterT0(1) }] });
 		await h.start();
 		h.type("my draft");
 
-		h.press(Keys.ctrlR, Keys.escape);
+		h.press(Keys.ctrlR, "!", Keys.escape, Keys.enter);
 		await h.flush();
 		assertNoModal(h);
 
 		// Loading was cancelled: nothing shows up or changes once it would have finished.
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		assertNoModal(h);
-		assert.equal(h.editorText(), "my draft");
+		assert.equal(h.editorText(), "my draft!");
 		assert.deepEqual(h.submissions, []);
 	});
 
@@ -519,6 +575,35 @@ describe("dismissing", () => {
 });
 
 describe("keybindings", () => {
+	test("Escape as a cancel key wins over confirm, and the hints show the remaining confirm key", async (t) => {
+		const h = useHarness(t, { keybindings: { "tui.select.confirm": ["esc", "enter"] } });
+		writeThreePrompts(h);
+		await h.start();
+		h.type("squash");
+		openToBrowse(h);
+		await h.loaded();
+		assert.match(h.modalHints().join("  "), /enter recall {2}escape keep query/);
+		h.press("\x1b[27u"); // Kitty Escape
+		await h.flush();
+
+		assertNoModal(h);
+		assert.equal(h.editorText(), "");
+	});
+
+	test("a rebound cancel key discards edits even when the terminal sends it as Escape", async (t) => {
+		const h = useHarness(t, { keybindings: { "tui.select.cancel": "ctrl+[" } });
+		await h.start();
+		h.type("draft");
+		h.press(Keys.left, Keys.ctrlR);
+		await h.loaded();
+		h.press("!", Keys.escape); // legacy Ctrl+[; Escape itself is not bound
+		await h.flush();
+
+		assertNoModal(h);
+		assert.equal(h.editorText(), "draft");
+		assert.deepEqual(h.editorCursor(), { line: 0, col: 4 });
+	});
+
 	test("rebound confirm, cancel and list-navigation keys are honoured", async (t) => {
 		const h = useHarness(t, {
 			keybindings: {
@@ -536,7 +621,7 @@ describe("keybindings", () => {
 		await h.loaded();
 		h.press("\x0b", "\x0b", "\x0a"); // ctrl+k, ctrl+k, ctrl+j
 		assert.deepEqual(h.modalList(), ["  one", "› two", "  three"]);
-		h.press(Keys.enter, Keys.escape); // default keys no longer confirm or cancel
+		h.press(Keys.enter, Keys.escape, Keys.ctrlC); // default keys no longer confirm or cancel
 		await h.flush();
 		assertModalShown(h);
 		h.press("\x0f"); // ctrl+o
@@ -545,7 +630,7 @@ describe("keybindings", () => {
 
 		h.press(Keys.ctrlR);
 		await h.loaded();
-		h.press("\x07"); // ctrl+g
+		h.press("!", "\x07"); // ctrl+g
 		await h.flush();
 		assertNoModal(h);
 		assert.equal(h.editorText(), "two");

@@ -19,7 +19,7 @@ import { sameKey } from "./key-syntax.ts";
 import type { MatchOutcome, Matcher } from "./matcher.ts";
 
 /** How the history modal closed. */
-export type ModalResult = { kind: "confirm"; text: string } | { kind: "dismiss" };
+export type ModalResult = { kind: "confirm"; text: string } | { kind: "keep"; text: string } | { kind: "discard" };
 
 export interface HistoryModalOptions {
 	tui: TUI;
@@ -27,6 +27,8 @@ export interface HistoryModalOptions {
 	keybindings: KeybindingsManager;
 	/** The input bar's text when the modal opened; it becomes the starting query. */
 	draft: string;
+	/** Whether a single-line query can safely replace the original draft. */
+	canKeepQuery: boolean;
 	/** Loads a scope's records to browse. The signal aborts when the load is superseded or the modal closes. */
 	loadRecords: (scope: Scope, signal: AbortSignal) => Promise<HistoryRecord[]>;
 	/** Filters and ranks the records for a non-empty query. */
@@ -60,32 +62,33 @@ function otherScope(scope: Scope): Scope {
 /** The modal's own keys, checked before the search key: Pi's keybindings for closing and navigating a list. */
 const LIST_KEYBINDINGS = ["tui.select.cancel", "tui.select.confirm", "tui.select.up", "tui.select.down"] as const;
 
-/** A list keybinding that has the search key too. */
-export interface SearchKeyConflict {
-	keybinding: (typeof LIST_KEYBINDINGS)[number];
+type ListKeybinding = (typeof LIST_KEYBINDINGS)[number];
+
+/** A terminal may send Escape for Ctrl+[ even when Escape itself is unbound. */
+function escapeKey(keybindings: KeybindingsManager): KeyId | undefined {
+	return keybindings.getKeys("tui.select.cancel").find((key) => sameKey(key, "escape"));
+}
+
+/** The list action that takes priority for a key. */
+export interface ListAction {
+	keybinding: ListKeybinding;
+	/** The key acts as Escape, rather than an ordinary cancellation. */
+	isEscape: boolean;
 	/** Pi's description of the keybinding, such as "Move selection up". */
 	description: string;
 }
 
 /**
- * The list keybinding that the search key also acts as, if any, in the effective Pi keybindings.
- * When the search key opened the modal, its own input (as this terminal sent it) is matched: so a
- * shared binding counts, and so does a key the terminal sends identically, such as Ctrl+M arriving
- * as Enter without the Kitty keyboard protocol; with the protocol they stay distinct. Without that
- * input (the Up entry opened the modal), only a list keybinding that has the search key itself
- * counts.
+ * Only the key that opened history tells us how this terminal encodes it. Use that input for
+ * known aliases (e.g. legacy Ctrl+M arriving as Enter); otherwise compare the bindings by name.
  */
-export function searchKeyConflict(
-	searchKey: KeyId,
-	searchKeyInput: string | undefined,
-	keybindings: KeybindingsManager,
-): SearchKeyConflict | undefined {
-	const hasSearchKey = (name: (typeof LIST_KEYBINDINGS)[number]) =>
-		searchKeyInput === undefined
-			? keybindings.getKeys(name).some((key) => sameKey(key, searchKey))
-			: keybindings.matches(searchKeyInput, name);
-	const keybinding = LIST_KEYBINDINGS.find(hasSearchKey);
-	return keybinding && { keybinding, description: keybindings.getDefinition(keybinding).description ?? keybinding };
+function listAction(key: KeyId, input: string | undefined, keybindings: KeybindingsManager): ListAction | undefined {
+	const matches = (bound: KeyId) => input === undefined ? sameKey(key, bound) : matchesKey(input, bound);
+	const keybinding = LIST_KEYBINDINGS.find((name) => keybindings.getKeys(name).some(matches));
+	if (!keybinding) return undefined;
+	const escape = escapeKey(keybindings);
+	const isEscape = escape !== undefined && matches(escape);
+	return { keybinding, isEscape, description: keybindings.getDefinition(keybinding).description ?? keybinding };
 }
 
 /** Pause after a query edit before matching, so a burst of keys starts one matcher run. */
@@ -121,7 +124,7 @@ const RESERVED_ROWS = FRAME_ROWS + 8;
  * The single Pi-drawn overlay through which history is browsed and searched.
  *
  * Invariant: the modal never touches Pi's input bar. It only reports a result through `done`;
- * applying a confirmed record is the editor integration's job, and dismissal changes nothing.
+ * applying it is the editor integration's job.
  */
 export class HistoryModal implements Component, Focusable {
 	private readonly options: HistoryModalOptions;
@@ -129,6 +132,8 @@ export class HistoryModal implements Component, Focusable {
 	private closed = false;
 	/** Pi's single-line input; render the prompt separately so it follows the shrinking gutter. */
 	private readonly query = new Input({ prompt: "" });
+	/** Compare with the seeded input, not the draft: whitespace-only drafts start with an empty query. */
+	private readonly initialQuery: string;
 	/** Every open starts in repo scope. */
 	private scope: Scope = "repo";
 	/** Cancels loading the current scope's records; a scope switch supersedes it. */
@@ -148,15 +153,16 @@ export class HistoryModal implements Component, Focusable {
 	 * The modal key the search key is also bound to, if any. That key keeps its list action, so
 	 * the modal can always be closed and navigated, and the scope cannot be switched.
 	 */
-	readonly searchKeyConflict: SearchKeyConflict | undefined;
+	readonly searchKeyConflict: ListAction | undefined;
 
 	constructor(options: HistoryModalOptions) {
 		this.options = options;
-		this.searchKeyConflict = searchKeyConflict(options.searchKey, options.searchKeyInput, options.keybindings);
+		this.searchKeyConflict = listAction(options.searchKey, options.searchKeyInput, options.keybindings);
 		const query = startingQuery(options.draft);
 		// Seeded as a bracketed paste: Input has no API to place the cursor, and a paste leaves it
 		// at the end, ready for refining.
 		if (query) this.query.handleInput(`\x1b[200~${query}\x1b[201~`);
+		this.initialQuery = this.query.getValue();
 		this.loadHistory();
 	}
 
@@ -166,7 +172,10 @@ export class HistoryModal implements Component, Focusable {
 		if (this.closed) return;
 		const { keybindings } = this.options;
 		if (keybindings.matches(data, "tui.select.cancel")) {
-			this.close({ kind: "dismiss" });
+			const text = this.query.getValue();
+			const escape = escapeKey(keybindings);
+			const keep = this.options.canKeepQuery && escape && matchesKey(data, escape) && text !== this.initialQuery;
+			this.close(keep ? { kind: "keep", text } : { kind: "discard" });
 		} else if (keybindings.matches(data, "tui.select.confirm")) {
 			// Out-of-date results are not what the query line asks for (for example after typing a
 			// query and Enter in one input batch), so they cannot be confirmed.
@@ -205,8 +214,8 @@ export class HistoryModal implements Component, Focusable {
 	 * so a resize re-renders the modal to fit.
 	 *
 	 * The frame and title take the scope's colour and the title names the scope, so the scope is
-	 * plain even where the two colours are hard to tell apart. The key hints start with the scope the
-	 * search key switches to, or, when a list key has it, that the scope cannot be switched.
+	 * plain even where the two colours are hard to tell apart. When there is room, the hints start with the
+	 * scope the search key switches to or say why the scope cannot be switched.
 	 */
 	render(width: number): string[] {
 		const { theme } = this.options;
@@ -236,7 +245,7 @@ export class HistoryModal implements Component, Focusable {
 		const selected = this.selectedRecord();
 		const lastUse = selected ? describeLastUse(selected, contentWidth) : "";
 		const previewRule = lastUse ? edge("├", theme.fg("muted", lastUse), "┤") : rule;
-		const hints = packHints(this.keyHints(), contentWidth);
+		const hints = this.keyHints(contentWidth);
 		const { listRows, previewRows } = this.layout(hints.length - 1);
 		return [
 			top,
@@ -250,29 +259,56 @@ export class HistoryModal implements Component, Focusable {
 		];
 	}
 
+	/** The first key not already taken by Escape or a higher-priority list action. */
+	private firstKey(name: ListKeybinding): string {
+		const { keybindings, searchKeyInput } = this.options;
+		for (const key of keybindings.getKeys(name)) {
+			// Prefer the known terminal input for aliases of the key that opened history.
+			const input = searchKeyInput !== undefined && matchesKey(searchKeyInput, key) ? searchKeyInput : undefined;
+			const action = listAction(key, input, keybindings);
+			if (action?.keybinding === name && !action.isEscape) return key;
+		}
+		return "";
+	}
+
 	/**
 	 * The keys, in Pi's hint style: first what the search key does, which names the scope it switches
-	 * to (or, when a list key has it, that the scope cannot be switched); then navigating, confirming
-	 * and cancelling, each by the first key Pi's keybindings give it, and left out when they give it
-	 * none.
+	 * to (or, when a list key has it, that the scope cannot be switched); then the first bound key
+	 * for each action. Escape and the other select-cancel keys have different effects here.
 	 */
-	private keyHints(): string[] {
-		const { keybindings, searchKey } = this.options;
+	private keyHints(width: number): string[] {
+		const { keybindings, searchKey, canKeepQuery } = this.options;
+		const escape = escapeKey(keybindings);
+		const escapeAction = canKeepQuery ? "keep query" : "keep draft";
 		const conflict = this.searchKeyConflict;
 		const action = conflict
-			? `${conflict.description.toLowerCase()} (scope switch unavailable)`
+			? `${conflict.isEscape ? escapeAction : conflict.description.toLowerCase()} (scope switch unavailable)`
 			: `switch to ${otherScope(this.scope)}`;
-		/** The first key bound to `keybinding`; "" when none is. */
-		const firstKey = (keybinding: (typeof LIST_KEYBINDINGS)[number]) => keybindings.getKeys(keybinding)[0] ?? "";
-		const hint = (key: string, description: string) => (key ? [rawKeyHint(key, description)] : []);
+		const hint = (key: string | undefined, description: string) => (key ? [rawKeyHint(key, description)] : []);
 		// Pi's own hints write the arrow keys as one "↑↓".
-		const navigation = [firstKey("tui.select.up"), firstKey("tui.select.down")].filter(Boolean).map(arrow);
-		return [
-			rawKeyHint(searchKey, action),
-			...hint(navigation.join(navigation.every((key) => key.length === 1) ? "" : "/"), "navigate"),
-			...hint(firstKey("tui.select.confirm"), "confirm"),
-			...hint(firstKey("tui.select.cancel"), "cancel"),
-		];
+		const navigation = [this.firstKey("tui.select.up"), this.firstKey("tui.select.down")].filter(Boolean).map(arrow);
+		const arrows = navigation.join(navigation.every((key) => key.length === 1) ? "" : "/");
+		const confirm = this.firstKey("tui.select.confirm");
+		const cancel = this.firstKey("tui.select.cancel");
+		const exits = (esc: string | undefined) => [...hint(confirm, "recall"), ...hint(esc, escapeAction), ...hint(cancel, "cancel")];
+
+		// Reserve one list row; the last hint shares the bottom edge. If even abbreviated hints
+		// would put the exits below Pi's overlay cutoff, show just the exits.
+		const maxRows = this.overlayRows() - FRAME_ROWS;
+		const full = packHints([rawKeyHint(searchKey, action), ...hint(arrows, "navigate"), ...exits(escape)], width);
+		if (full.length <= maxRows) return full;
+		const shortExits = exits(escape && "esc");
+		const scope = rawKeyHint(searchKey, conflict ? action : otherScope(this.scope));
+		const compact = packHints([scope, ...hint(arrows, "nav"), ...shortExits], width);
+		if (compact.length <= maxRows || !shortExits.length) return compact;
+		const exitsOnly = packHints(shortExits, width);
+		if (exitsOnly.length <= maxRows) return exitsOnly;
+		// At 40×8 the bottom edge has only 32 columns for all three exits.
+		return packHints([
+			...hint(sameKey(confirm, "enter") ? "↵" : confirm, "pick"),
+			...hint(escape && "esc", canKeepQuery ? "query" : "draft"),
+			...hint(cancel, "cancel"),
+		], width);
 	}
 
 	/**
@@ -361,6 +397,10 @@ export class HistoryModal implements Component, Focusable {
 			.reverse();
 	}
 
+	private overlayRows(): number {
+		return Math.floor((this.options.tui.terminal.rows * OVERLAY_MAX_HEIGHT_PERCENT) / 100);
+	}
+
 	/**
 	 * How many rows the list and the preview get at the terminal's current height, read at every
 	 * render, so the modal fits again after a resize, besides `hintRows` rows of key hints above the
@@ -374,7 +414,7 @@ export class HistoryModal implements Component, Focusable {
 		const free = terminalRows - RESERVED_ROWS - hintRows;
 		let previewRows = Math.max(1, Math.min(PREVIEW_ROWS, free - MIN_LIST_ROWS));
 		let listRows = Math.max(MIN_LIST_ROWS, Math.min(MAX_LIST_ROWS, free - previewRows));
-		const room = Math.floor((terminalRows * OVERLAY_MAX_HEIGHT_PERCENT) / 100) - FRAME_ROWS - hintRows;
+		const room = this.overlayRows() - FRAME_ROWS - hintRows;
 		previewRows = Math.max(0, Math.min(previewRows, room - listRows));
 		listRows = Math.max(1, Math.min(listRows, room - previewRows));
 		return { listRows, previewRows };

@@ -1,6 +1,6 @@
 import { CustomEditor, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type Editor, type EditorComponent, getKeybindings, type KeyId, matchesKey } from "@earendil-works/pi-tui";
-import { HistoryModal, type ModalResult, OVERLAY_MAX_HEIGHT_PERCENT, type SearchKeyConflict } from "./history-modal.ts";
+import { HistoryModal, type ListAction, type ModalResult, OVERLAY_MAX_HEIGHT_PERCENT } from "./history-modal.ts";
 import type { HistorySource, SessionContext } from "./history-source.ts";
 import type { Matcher } from "./matcher.ts";
 
@@ -62,8 +62,9 @@ export function installEditorIntegration(ctx: ExtensionContext, options: EditorI
 		const openModal = ({ historySource, matcher, searchKey }: ConfiguredParts, searchKeyInput: string | undefined) => {
 			const session: { modal?: HistoryModal } = {};
 			pending = session;
-			// The draft as the user wrote it: a collapsed paste counts with its content.
-			const draft = editor.getExpandedText?.() ?? editor.getText();
+			// Search expanded paste contents, but never write them or flattened lines back over the draft.
+			const text = editor.getText();
+			const draft = editor.getExpandedText?.() ?? text;
 			ctx.ui
 				.custom<ModalResult>(
 					(modalTui, modalTheme, modalKeybindings, done) => {
@@ -72,6 +73,7 @@ export function installEditorIntegration(ctx: ExtensionContext, options: EditorI
 							theme: modalTheme,
 							keybindings: modalKeybindings,
 							draft,
+							canKeepQuery: draft === text && !/[\r\n]/.test(text),
 							loadRecords: (scope, signal) => historySource.load(scope, options.sessionContext(), signal),
 							matcher,
 							searchKey,
@@ -86,9 +88,8 @@ export function installEditorIntegration(ctx: ExtensionContext, options: EditorI
 					{ overlay: true, overlayOptions: { anchor: "bottom-center", width: "100%", maxHeight: `${OVERLAY_MAX_HEIGHT_PERCENT}%` } },
 				)
 				.then((result) => {
-					// Dismissal leaves the input bar untouched. Confirmation replaces the whole draft;
-					// setText leaves the cursor at the end. Nothing is submitted.
-					if (result?.kind === "confirm") editor.setText(result.text);
+					// setText places the cursor at the end without submitting. Cancel and teardown do nothing.
+					if (result?.kind === "confirm" || result?.kind === "keep") editor.setText(result.text);
 				})
 				.finally(() => {
 					if (pending === session) pending = undefined;
@@ -158,7 +159,7 @@ function startsHistoryRecall(editor: EditorComponent & Partial<Pick<Editor, "get
 }
 
 /** What to tell the user about a list key that has the search key too; undefined when none has. */
-function conflictProblem(searchKey: KeyId, conflict: SearchKeyConflict | undefined): string | undefined {
+function conflictProblem(searchKey: KeyId, conflict: ListAction | undefined): string | undefined {
 	if (!conflict) return undefined;
 	const { keybinding, description } = conflict;
 	return (
