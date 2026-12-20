@@ -6,28 +6,17 @@ export interface FilterConfig {
 	patterns: string[];
 }
 
-/** True when the restored prompt should be excluded from history. */
+/** Presets run locally; custom patterns run in a worker so a slow match can't block input. */
 export interface PromptFilter {
-	(text: string): boolean;
-	/** A structured-cloneable copy of the rules when custom patterns need to run off the UI thread. */
-	readonly rules?: FilterRules;
-}
-
-export interface FilterRules {
-	readonly herdrCore: boolean;
+	readonly preset?: (text: string) => boolean;
 	readonly patterns: readonly RegExp[];
 }
 
-/** Compile the validated rules once per session. With no rules there's no predicate to run. */
+/** Compile the validated rules once per session. */
 export function createPromptFilter({ multiplexers, patterns }: FilterConfig): PromptFilter | undefined {
-	const herdrCore = multiplexers.includes("herdr-core");
-	if (patterns.length === 0) return herdrCore ? isHerdrCoreMessage : undefined;
-	const rules = { herdrCore, patterns: patterns.map((source) => new RegExp(source)) };
-	return Object.assign((text: string) => matchesRules(rules, text), { rules });
-}
-
-export function matchesRules(rules: FilterRules, text: string): boolean {
-	return (rules.herdrCore && isHerdrCoreMessage(text)) || rules.patterns.some((pattern) => pattern.test(text));
+	const preset = multiplexers.includes("herdr-core") ? isHerdrCoreMessage : undefined;
+	if (!preset && patterns.length === 0) return undefined;
+	return { preset, patterns: patterns.map((source) => new RegExp(source)) };
 }
 
 const NOTE = "<hc>";
@@ -61,7 +50,9 @@ function isParentNotification(text: string): boolean {
 	if (!isTerminalAddress(address) || !text.endsWith(hint)) return false;
 	const note = text.slice(space + 1, -hint.length);
 	for (const marker of ["Read", "See"]) {
-		if (note.endsWith(marker)) return note.slice(0, -marker.length).trim() !== "";
+		if (!note.endsWith(marker)) continue;
+		const event = note.slice(0, -marker.length);
+		return /\s$/.test(event) && event.trim() !== "";
 	}
 	return false;
 }
@@ -71,8 +62,11 @@ function isAddressWithSuffix(value: string, attribute: "from" | "reach"): boolea
 	const space = value.indexOf(" ");
 	if (space === -1) return isTerminalAddress(value);
 	const suffix = value.slice(space + 1);
-	if (suffix === "" || /[\r\n\u2028\u2029'<>]/.test(suffix)) return false;
-	if (attribute === "from" && suffix.trim() !== suffix) return false;
+	// The terminal name in from must be unpadded. A reach hint is free text, so
+	// surrounding whitespace is fine as long as there is an actual hint.
+	const trimmed = suffix.trim();
+	if (!trimmed || (attribute === "from" && trimmed !== suffix)) return false;
+	if (/[\r\n\u2028\u2029'<>]/.test(suffix)) return false;
 	return isTerminalAddress(value.slice(0, space));
 }
 

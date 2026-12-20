@@ -41,7 +41,10 @@ describe("herdr-core messages", () => {
 		assert.ok(isHerdrCoreMessage('<hc from="t3 lead" reach="hc send t3 when done or stuck">review</hc>'));
 		assert.ok(isHerdrCoreMessage('<hc from="reina/t3" reach="hc send relay/t2a">review</hc>'));
 		assert.ok(isHerdrCoreMessage('<hc from="t7" reach="hc send t7 reply here ">task</hc>'));
-		for (const reach of ["", "hc read t1", "hc send ", "hc send user", "hc send t7 ", "hc send t7 a\nb", "hc send t7 <x>", 'hc send t7" x="y']) {
+		for (const reach of [
+			"", "hc read t1", "hc send ", "hc send user", "hc send t7 ", "hc send t7  ", "hc send t7 \t",
+			"hc send t7 a\nb", "hc send t7 <x>", 'hc send t7" x="y',
+		]) {
 			assert.ok(!isHerdrCoreMessage(`<hc from="t1" reach="${reach}">review</hc>`), reach);
 		}
 	});
@@ -61,6 +64,8 @@ describe("herdr-core messages", () => {
 			"<hc>t7 explain this command: hc read t7</hc>",
 			"<hc>t7 : hc read t7</hc>",
 			"<hc>t7 Read: hc read t7</hc>",
+			"<hc>t7 xRead: hc read t7</hc>",
+			"<hc>t7 fooSee: hc read t7</hc>",
 			"<hc>t7 See: hc read t7</hc>",
 			"<hc>t7   : hc read t7</hc>",
 			"<hc>t7 exited. Read: hc read t70</hc>",
@@ -73,11 +78,13 @@ describe("herdr-core messages", () => {
 });
 
 /** Open history or switch scope, waiting for the new list. */
-async function browse(h: Harness): Promise<string[]> {
+async function open(h: Harness): Promise<string[]> {
 	h.press(Keys.ctrlR);
 	await h.loaded();
 	return h.modalList();
 }
+
+const switchScope = open;
 
 /** Apply a new configuration while browsing, as after dismissing the modal and running /reload. */
 async function reloadWithConfig(h: Harness, config: object): Promise<void> {
@@ -97,7 +104,7 @@ describe("prompt filters", () => {
 			h.writeConfig(config);
 			await h.start();
 
-			assert.deepEqual(await browse(h), [`  ${report}`, `› ${agent}`]);
+			assert.deepEqual(await open(h), [`  ${report}`, `› ${agent}`]);
 			assert.deepEqual(h.notifications, []);
 		});
 	}
@@ -121,8 +128,8 @@ describe("prompt filters", () => {
 		h.livePrompt("<hc>t3 blocked. See: hc read t3</hc>", minutesAfterT0(6));
 		h.livePrompt(agent, minutesAfterT0(7));
 
-		assert.deepEqual(await browse(h), [`  explain ${report}`, `› ${agent}`]);
-		assert.deepEqual(await browse(h), ["  elsewhere", `  explain ${report}`, `› ${agent}`]);
+		assert.deepEqual(await open(h), [`  explain ${report}`, `› ${agent}`]);
+		assert.deepEqual(await switchScope(h), ["  elsewhere", `  explain ${report}`, `› ${agent}`]);
 		assert.deepEqual(h.notifications, []);
 		assert.equal(readFileSync(file, "utf8"), original);
 	});
@@ -137,7 +144,7 @@ describe("prompt filters", () => {
 		h.writeConfig({ filters: { patterns: ["^/skill:close-code-review\\b", "hidden instructions"] } });
 		await h.start();
 
-		assert.deepEqual(await browse(h), [`  ${report}`, "› /skill:code-review go"]);
+		assert.deepEqual(await open(h), [`  ${report}`, "› /skill:code-review go"]);
 		assert.deepEqual(h.notifications, []);
 	});
 
@@ -146,7 +153,7 @@ describe("prompt filters", () => {
 		h.writeConfig({ filters: { patterns: ["^a+🚀done$"] } });
 		await h.start();
 
-		assert.deepEqual(await browse(h), ["  older", "› newer"]);
+		assert.deepEqual(await open(h), ["  older", "› newer"]);
 	});
 
 	test("/reload filters the live session in both directions and an empty repo can still switch scope", async (t) => {
@@ -154,14 +161,14 @@ describe("prompt filters", () => {
 		h.writeSession({ cwd: h.path("work/other"), prompts: [{ text: "elsewhere", timestamp: minutesAfterT0(1) }] });
 		await h.start();
 		h.livePrompt(agent, minutesAfterT0(2));
-		assert.deepEqual(await browse(h), [`› ${agent}`]);
+		assert.deepEqual(await open(h), [`› ${agent}`]);
 
 		await reloadWithConfig(h, { filters: { patterns: ["^\\[agent:"] } });
-		assert.deepEqual(await browse(h), ["No history yet"]);
-		assert.deepEqual(await browse(h), ["› elsewhere"]);
+		assert.deepEqual(await open(h), ["No history yet"]);
+		assert.deepEqual(await switchScope(h), ["› elsewhere"]);
 
 		await reloadWithConfig(h, {});
-		assert.deepEqual(await browse(h), [`› ${agent}`]);
+		assert.deepEqual(await open(h), [`› ${agent}`]);
 	});
 
 	test("/reload re-filters cached files and ended ephemeral sessions without losing excluded prompts", needsPosixPermissions, async (t) => {
@@ -178,16 +185,16 @@ describe("prompt filters", () => {
 		await h.start();
 		h.livePrompt(agent, minutesAfterT0(3));
 		await h.start("new", { liveEntries: [] });
-		assert.deepEqual(await browse(h), ["› from disk"]);
+		assert.deepEqual(await open(h), ["› from disk"]);
 
 		// Neither a fresh read nor the live session can supply the hidden prompts now.
 		chmodSync(file, 0);
 		try {
 			await reloadWithConfig(h, {});
-			assert.deepEqual(await browse(h), ["  from disk", `  ${report}`, `› ${agent}`]);
+			assert.deepEqual(await open(h), ["  from disk", `  ${report}`, `› ${agent}`]);
 
 			await reloadWithConfig(h, enabled);
-			assert.deepEqual(await browse(h), ["› from disk"]);
+			assert.deepEqual(await open(h), ["› from disk"]);
 		} finally {
 			chmodSync(file, 0o600);
 		}
@@ -199,7 +206,7 @@ describe("prompt filters", () => {
 			h.writeConfig({ recordLimit: 2, filters });
 			await h.start();
 
-			assert.deepEqual(await browse(h), [`  ${report}`, `› ${agent}`]);
+			assert.deepEqual(await open(h), [`  ${report}`, `› ${agent}`]);
 			assert.equal(h.notifications.length, 1);
 			assert.match(h.notifications[0]?.message ?? "", /"filters" must be a JSON object/);
 		});
@@ -216,7 +223,7 @@ describe("prompt filters", () => {
 		});
 		await h.start();
 
-		assert.deepEqual(await browse(h), ["› human"]);
+		assert.deepEqual(await open(h), ["› human"]);
 		assert.equal(h.notifications.length, 1);
 		assert.equal(h.notifications[0]?.type, "warning");
 		const message = h.notifications[0]?.message ?? "";
@@ -239,7 +246,7 @@ describe("prompt filters", () => {
 			h.writeConfig({ filters });
 			await h.start();
 
-			assert.deepEqual(await browse(h), [`› ${kept}`]);
+			assert.deepEqual(await open(h), [`› ${kept}`]);
 			assert.deepEqual(h.notifications, [
 				{
 					message: `pi-history: invalid settings in ${h.configPath}: "filters.${key}" must be an array, using [].`,
@@ -268,7 +275,7 @@ describe("prompt filters", () => {
 		await h.start("new");
 		assert.equal(h.notifications.length, 3);
 		assert.deepEqual(h.notifications[2], h.notifications[1]);
-		assert.deepEqual(await browse(h), [`› ${report}`]);
+		assert.deepEqual(await open(h), [`› ${report}`]);
 	});
 
 	test("the union of presets and patterns is excluded before the record limit and matcher", needsStub, async (t) => {
@@ -284,7 +291,7 @@ describe("prompt filters", () => {
 		await h.start();
 
 		assert.deepEqual(h.notifications, []);
-		assert.deepEqual(await browse(h), ["  two", "› one"]);
+		assert.deepEqual(await open(h), ["  two", "› one"]);
 		h.type("o");
 		await h.waitFor(() => h.matcherCalls().length > 0, "the matcher to start");
 		assert.deepEqual(h.matcherCalls()[0]?.input, ["one", "two"]);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { accessSync, constants, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { TestContext } from "node:test";
@@ -21,7 +21,13 @@ function executable(name: string): string {
 }
 
 /** An isolated tmux server is both the controlling PTY and the terminal emulator. */
-export async function launchPi(t: TestContext, options: { matcher: "fzf" | "sk"; customEditor?: boolean; skill?: boolean; holdHistoryRead?: boolean }) {
+export async function launchPi(t: TestContext, options: {
+	matcher: "fzf" | "sk";
+	customEditor?: boolean;
+	skill?: boolean;
+	holdHistoryRead?: boolean;
+	installedPatterns?: string[];
+}) {
 	assert.ok(process.platform === "linux" || process.platform === "darwin", "PTY smoke suite requires Linux or macOS.");
 	const tmux = executable("tmux");
 	const matchers = { fzf: executable("fzf"), sk: executable("sk") };
@@ -40,7 +46,17 @@ export async function launchPi(t: TestContext, options: { matcher: "fzf" | "sk";
 	for (const path of [agent, cwd, sessions, join(root, "tmp")]) mkdirSync(path, { recursive: true });
 	writeFileSync(submissions, "");
 	writeFileSync(join(agent, "auth.json"), "{}");
-	writeFileSync(join(agent, "pi-history.json"), JSON.stringify({ matcher: options.matcher, matcherCommand: matchers[options.matcher] }));
+	// Use a real copy: a symlink would resolve back to the checkout outside node_modules.
+	const extension = options.installedPatterns ? join(root, "node_modules/pi-history") : repo;
+	if (options.installedPatterns) {
+		cpSync(join(repo, "src"), join(extension, "src"), { recursive: true });
+		cpSync(join(repo, "package.json"), join(extension, "package.json"));
+	}
+	writeFileSync(join(agent, "pi-history.json"), JSON.stringify({
+		matcher: options.matcher,
+		matcherCommand: matchers[options.matcher],
+		filters: options.installedPatterns && { patterns: options.installedPatterns },
+	}));
 	writeFileSync(join(sessions, "history.jsonl"), [
 		{ type: "session", version: 3, id: "fixture", timestamp: "2026-01-01T00:00:00Z", cwd },
 		...["older prompt", "newest prompt"].map((text, i) => ({
@@ -108,7 +124,7 @@ export async function launchPi(t: TestContext, options: { matcher: "fzf" | "sk";
 		"-e", join(repo, "test/pty/guard.ts"),
 		...(options.customEditor ? ["-e", join(repo, "test/pty/marker-editor.ts")] : []),
 		...(options.holdHistoryRead ? ["-e", join(repo, "test/pty/held-history-read.ts")] : []),
-		"-e", join(repo, "src/index.ts"),
+		"-e", join(extension, "src/index.ts"),
 		...(options.skill ? ["--skill", join(agent, "skills/pty-fixture/SKILL.md")] : []));
 	const screen = () => terminal("capture-pane", "-p", "-t", "smoke:0.0");
 	async function waitFor(predicate: (screen: string) => boolean): Promise<string> {

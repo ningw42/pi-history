@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
 import { type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
-import type { FilterRules, PromptFilter } from "./history-filter.ts";
+import type { PromptFilter } from "./history-filter.ts";
 import { restoreSkillInvocation } from "./skill-restoration.ts";
 
 /** Pi's documented environment override for the session directory. */
@@ -121,7 +121,7 @@ export interface HistorySource {
 export interface HistorySourceOptions {
 	/** How many unique records, newest first, a load returns at most. */
 	recordLimit: number;
-	/** Omit matching prompts before de-duplication and the record limit. */
+	/** Omit matching prompts before the record limit. */
 	exclude?: PromptFilter;
 }
 
@@ -142,106 +142,85 @@ export function createHistorySource({ recordLimit, exclude }: HistorySourceOptio
 	return {
 		async load(scope, context, signal) {
 			const slices = timeSlices(signal);
-			const groups = recordsInScope(scope, context, slices);
+			const inScope = scope === "global" ? async () => true : await inRepoScopeOf(context.cwd);
+			const { live, storage } = context;
 			const newest = new Map<string, HistoryRecord>();
-			// Filter only while collecting: cached files and ended ephemeral sessions must
-			// still have every restored prompt when /reload changes the rules.
-			if (exclude?.rules) {
-				await collectWithPatterns(groups, newest, exclude.rules, slices);
-			} else {
-				for await (const records of groups) {
-					for (const record of records) {
-						if (!exclude?.(record.text)) keepNewest(newest, record);
-						if (slices.due()) await slices.next();
-					}
+			// Keep cached files and ended ephemeral prompts intact for the next /reload.
+			const preset = exclude?.preset;
+			const keepAll = async (records: Iterable<HistoryRecord>) => {
+				for (const record of records) {
+					if (!preset?.(record.text)) keepNewest(newest, record);
+					if (slices.due()) await slices.next();
 				}
+			};
+			await keepAll(userPrompts(live.entries, live.cwd));
+			await keepAll(storageState(storage).endedEphemeralPrompts.values());
+			for (const [path, cached] of await refreshSessionFileCache(storage)) {
+				signal?.throwIfAborted();
+				if (slices.due()) await slices.next();
+				let prompts: HistoryRecord[];
+				try {
+					if (cached.cwd === undefined) cached.cwd = await recordedCwd(path);
+					if (cached.cwd === null || !(await inScope(cached.cwd))) continue;
+					prompts = cached.prompts ??= await readUserPrompts(path, cached.cwd, slices);
+				} catch {
+					signal?.throwIfAborted();
+					continue; // Unreadable for now: skipped, and read again at the next load.
+				}
+				await keepAll(prompts);
 			}
-			return newestFirst([...newest.values()], recordLimit, slices);
+			// Patterns are stateless and see only the restored text, the same key as keepNewest.
+			// Testing each key once excludes every use without copying duplicates to the worker.
+			const records = [...newest.values()];
+			const kept = exclude?.patterns.length && records.length
+				? await filterByPatterns(records, exclude.patterns, signal)
+				: records;
+			return newestFirst(kept, recordLimit, slices);
 		},
 	};
-}
-
-/** Restored prompts grouped by session, so the common path doesn't await each record. */
-async function* recordsInScope(scope: Scope, context: SessionContext, slices: TimeSlices) {
-	const { signal } = slices;
-	const inScope = scope === "global" ? async () => true : await inRepoScopeOf(context.cwd);
-	const { live, storage } = context;
-	yield userPrompts(live.entries, live.cwd);
-	yield storageState(storage).endedEphemeralPrompts.values();
-	for (const [path, cached] of await refreshSessionFileCache(storage)) {
-		signal?.throwIfAborted();
-		if (slices.due()) await slices.next();
-		let prompts: HistoryRecord[];
-		try {
-			if (cached.cwd === undefined) cached.cwd = await recordedCwd(path);
-			if (cached.cwd === null || !(await inScope(cached.cwd))) continue;
-			prompts = cached.prompts ??= await readUserPrompts(path, cached.cwd, slices);
-		} catch {
-			signal?.throwIfAborted();
-			continue; // Unreadable for now: skipped, and read again at the next load.
-		}
-		yield prompts;
-	}
 }
 
 /** Bound synchronous structured cloning on the UI thread, even for a single huge prompt. */
 const MESSAGE_CHARS = 1024 * 1024;
 const BATCH_RECORDS = 1024;
 
-/**
- * One RegExp.test can outlast a time slice. Run custom patterns in a worker owned by this load,
- * so changing scope or closing the modal can interrupt even that one match. Bound the amount of
- * text cloned per message and keep just one batch in flight, preserving order on timestamp ties.
- */
-async function collectWithPatterns(
-	groups: AsyncIterable<Iterable<HistoryRecord>>,
-	newest: Map<string, HistoryRecord>,
-	rules: FilterRules,
-	slices: TimeSlices,
-): Promise<void> {
-	const { signal } = slices;
-	let worker: Worker | undefined;
-	const batch: HistoryRecord[] = [];
-	let chars = 0;
-	const flush = async () => {
-		signal?.throwIfAborted();
-		worker ??= new Worker(new URL("./filter-worker.ts", import.meta.url), {
-			workerData: rules,
-			env: {},
-			// Workers don't use Pi's loader, and early Node 23 needs an explicit opt-in.
-			execArgv: ["--experimental-strip-types"],
-		});
-		const texts = batch.map((record) => record.text);
-		// An oversized prompt gets a batch of its own. Send its prefix in chunks, then
-		// its remainder as a normal batch so the worker always tests the complete text.
-		let first = texts[0]!;
-		while (first.length > MESSAGE_CHARS) {
-			worker.postMessage(first.slice(0, MESSAGE_CHARS));
-			await once(worker, "message", { signal });
-			first = first.slice(MESSAGE_CHARS);
-		}
-		texts[0] = first;
-		worker.postMessage(texts);
-		const [excluded] = await once(worker, "message", { signal });
-		for (const [i, record] of batch.entries()) {
-			if (!excluded[i]) keepNewest(newest, record);
-			if (slices.due()) await slices.next();
-		}
-		batch.length = 0;
-		chars = 0;
-	};
+/** One batch at a time preserves order on timestamp ties. Aborting interrupts even a single slow match. */
+async function filterByPatterns(records: HistoryRecord[], patterns: readonly RegExp[], signal?: AbortSignal): Promise<HistoryRecord[]> {
+	signal?.throwIfAborted();
+	// Workers don't use Pi's loader, and Node won't strip TypeScript under node_modules.
+	const worker = new Worker(new URL("./filter-worker.mjs", import.meta.url), { workerData: patterns, env: {}, execArgv: [] });
+	const kept: HistoryRecord[] = [];
 	try {
-		for await (const records of groups) {
-			for (const record of records) {
-				if (batch.length && (batch.length >= BATCH_RECORDS || chars + record.text.length > MESSAGE_CHARS)) await flush();
-				batch.push(record);
-				chars += record.text.length;
-				if (slices.due()) await slices.next();
+		for (let start = 0; start < records.length; ) {
+			const texts: string[] = [];
+			let chars = 0;
+			while (start + texts.length < records.length && texts.length < BATCH_RECORDS) {
+				const text = records[start + texts.length]!.text;
+				chars += text.length;
+				if (chars > MESSAGE_CHARS) break;
+				texts.push(text);
+			}
+			if (texts.length) {
+				worker.postMessage({ texts });
+			} else {
+				// A single oversized prompt must still be matched as a whole, not chunk by chunk.
+				const text = records[start]!.text;
+				for (let at = 0; at < text.length; at += MESSAGE_CHARS) {
+					const end = at + MESSAGE_CHARS;
+					const last = end >= text.length;
+					worker.postMessage({ chunk: text.slice(at, end), last });
+					if (!last) await once(worker, "message", { signal });
+				}
+			}
+			const [{ excluded }] = await once(worker, "message", { signal });
+			for (const skip of excluded) {
+				if (!skip) kept.push(records[start]!);
+				start++;
 			}
 		}
-		if (batch.length) await flush();
+		return kept;
 	} finally {
-		await worker?.terminate();
+		await worker.terminate();
 	}
 }
 
@@ -250,7 +229,6 @@ const SLICE_MS = 8;
 
 /** Time slices for history work that would otherwise hold Pi's main thread. */
 interface TimeSlices {
-	readonly signal?: AbortSignal;
 	/** Whether the current slice has run its time; checked between small units of work. */
 	due(): boolean;
 	/** Yield to the event loop, so Pi handles pending keys and renders, then start the next slice. Rejects once the load is aborted. */
@@ -260,7 +238,6 @@ interface TimeSlices {
 function timeSlices(signal: AbortSignal | undefined): TimeSlices {
 	let start = performance.now();
 	return {
-		signal,
 		due: () => performance.now() - start >= SLICE_MS,
 		async next() {
 			await nextTurn(undefined, { signal });
