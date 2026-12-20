@@ -3,14 +3,15 @@ import { test } from "node:test";
 import { launchPi } from "./terminal.ts";
 
 for (const matcher of ["fzf", "sk"] as const) {
-	test(`${matcher}: Up opens history; Enter recalls without submitting`, async (t) => {
-		const pi = await launchPi(t, { matcher });
+	test(`${matcher}: Up opens filtered history from node_modules; Enter recalls without submitting`, async (t) => {
+		const pi = await launchPi(t, { matcher, installedPatterns: ["^newest"] });
 		pi.key("Up");
-		await pi.waitFor((screen) => screen.includes("History · repo") && screen.includes("› newest prompt"));
+		const history = await pi.waitFor((screen) => screen.includes("History · repo") && !screen.includes("Loading history"));
+		assert.ok(history.includes("› older prompt") && !history.includes("newest prompt"), history);
 		pi.key("Enter");
-		await pi.waitFor((screen) => !screen.includes("History ·") && screen.includes("newest prompt"));
+		await pi.waitFor((screen) => !screen.includes("History ·") && screen.includes("older prompt"));
 		pi.text("!");
-		await pi.waitFor((screen) => screen.includes("newest prompt!"));
+		await pi.waitFor((screen) => screen.includes("older prompt!"));
 	});
 
 	test(`${matcher}: Ctrl+R searches the draft, toggles scope, and Escape preserves the cursor`, async (t) => {

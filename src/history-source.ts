@@ -1,9 +1,12 @@
+import { once } from "node:events";
 import { constants, type Dirent } from "node:fs";
 import { access, lstat, open, readdir, readFile, readlink, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import { type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import type { PromptFilter } from "./history-filter.ts";
 import { restoreSkillInvocation } from "./skill-restoration.ts";
 
 /** Pi's documented environment override for the session directory. */
@@ -111,13 +114,15 @@ function resolveUserPath(path: string, cwd: string): string {
 }
 
 export interface HistorySource {
-	/** The scope's records newest first, restored and then de-duplicated on their text, at most the record limit of them. */
+	/** The scope's records newest first, restored, filtered and de-duplicated on their text, up to the record limit. */
 	load(scope: Scope, context: SessionContext, signal?: AbortSignal): Promise<HistoryRecord[]>;
 }
 
 export interface HistorySourceOptions {
 	/** How many unique records, newest first, a load returns at most. */
 	recordLimit: number;
+	/** Omit matching prompts before the record limit. */
+	exclude?: PromptFilter;
 }
 
 /**
@@ -129,20 +134,22 @@ export interface HistorySourceOptions {
  * What is read from a file is cached until it changes (see `refreshSessionFileCache`). Session
  * files are only ever read.
  *
- * Loading runs on Pi's main thread in time slices (see `timeSlices`): parsing, de-duplicating and
- * ordering the records yield to the event loop between slices, so Pi keeps handling keys and
- * rendering however large the history is, and an aborted load stops at the next slice.
+ * Except for custom pattern matching, loading runs on Pi's main thread in time slices (see
+ * `timeSlices`). Parsing, collecting and ordering records yield between slices so Pi can keep
+ * handling keys and rendering. An aborted load stops at the next slice.
  */
-export function createHistorySource({ recordLimit }: HistorySourceOptions): HistorySource {
+export function createHistorySource({ recordLimit, exclude }: HistorySourceOptions): HistorySource {
 	return {
 		async load(scope, context, signal) {
 			const slices = timeSlices(signal);
 			const inScope = scope === "global" ? async () => true : await inRepoScopeOf(context.cwd);
 			const { live, storage } = context;
 			const newest = new Map<string, HistoryRecord>();
+			// Keep cached files and ended ephemeral prompts intact for the next /reload.
+			const preset = exclude?.preset;
 			const keepAll = async (records: Iterable<HistoryRecord>) => {
 				for (const record of records) {
-					keepNewest(newest, record);
+					if (!preset?.(record.text)) keepNewest(newest, record);
 					if (slices.due()) await slices.next();
 				}
 			};
@@ -162,9 +169,59 @@ export function createHistorySource({ recordLimit }: HistorySourceOptions): Hist
 				}
 				await keepAll(prompts);
 			}
-			return newestFirst([...newest.values()], recordLimit, slices);
+			// Patterns are stateless and see only the restored text, the same key as keepNewest.
+			// Testing each key once excludes every use without copying duplicates to the worker.
+			const records = [...newest.values()];
+			const kept = exclude?.patterns.length && records.length
+				? await filterByPatterns(records, exclude.patterns, signal)
+				: records;
+			return newestFirst(kept, recordLimit, slices);
 		},
 	};
+}
+
+/** Bound synchronous structured cloning on the UI thread, even for a single huge prompt. */
+const MESSAGE_CHARS = 1024 * 1024;
+const BATCH_RECORDS = 1024;
+
+/** One batch at a time preserves order on timestamp ties. Aborting interrupts even a single slow match. */
+async function filterByPatterns(records: HistoryRecord[], patterns: readonly RegExp[], signal?: AbortSignal): Promise<HistoryRecord[]> {
+	signal?.throwIfAborted();
+	// Workers don't use Pi's loader, and Node won't strip TypeScript under node_modules.
+	const worker = new Worker(new URL("./filter-worker.mjs", import.meta.url), { workerData: patterns, env: {}, execArgv: [] });
+	const kept: HistoryRecord[] = [];
+	try {
+		for (let start = 0; start < records.length; ) {
+			const texts: string[] = [];
+			let chars = 0;
+			while (start + texts.length < records.length && texts.length < BATCH_RECORDS) {
+				const text = records[start + texts.length]!.text;
+				chars += text.length;
+				if (chars > MESSAGE_CHARS) break;
+				texts.push(text);
+			}
+			if (texts.length) {
+				worker.postMessage({ texts });
+			} else {
+				// A single oversized prompt must still be matched as a whole, not chunk by chunk.
+				const text = records[start]!.text;
+				for (let at = 0; at < text.length; at += MESSAGE_CHARS) {
+					const end = at + MESSAGE_CHARS;
+					const last = end >= text.length;
+					worker.postMessage({ chunk: text.slice(at, end), last });
+					if (!last) await once(worker, "message", { signal });
+				}
+			}
+			const [{ excluded }] = await once(worker, "message", { signal });
+			for (const skip of excluded) {
+				if (!skip) kept.push(records[start]!);
+				start++;
+			}
+		}
+		return kept;
+	} finally {
+		await worker.terminate();
+	}
 }
 
 /** How long history work runs on Pi's main thread at a time before letting it handle keys and render. */

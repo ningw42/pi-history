@@ -72,12 +72,33 @@ Create `~/.pi/agent/pi-history.json`, or `$PI_CODING_AGENT_DIR/pi-history.json` 
 | `matcherCommand` | Matcher's name on `PATH` | Executable name or path, without arguments. `~/` expands to your home; other relative paths are relative to the agent directory, not the current project. |
 | `searchKey` | `"ctrl+r"` | Opens history and switches scope, in [Pi's keybinding syntax](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/keybindings.md#key-syntax), such as `"ctrl+t"` or `"alt+h"`. Escape takes no modifiers. |
 | `recordLimit` | `5000` | Maximum unique prompts per scope; a positive integer. |
+| `filters.multiplexers` | `[]` | [Exclude messages](#prompt-filters) by multiplexer preset. Currently only `"herdr-core"` is supported. |
+| `filters.patterns` | `[]` | Exclude prompts matching any of these non-empty JavaScript regular expression strings. |
 
 Run `/reload` to apply changes. Configuration is also read at startup, `/new`, `/resume` and `/fork`. Invalid settings fall back individually; an unreadable or malformed file uses all defaults. Unknown settings are ignored. Pi warns about problems once, repeating the warning only when they change.
 
 The search key takes precedence over Pi bindings while the input bar has focus. Inside the modal, confirm, cancel and navigation take precedence: if the search key conflicts with them, scope switching is unavailable and Pi warns you. Terminal aliases count too—for example, Ctrl+M may arrive as Enter and Ctrl+[ as Escape. Choose an unshared key to retain scope switching.
 
 Matcher default options (`FZF_DEFAULT_OPTS`, `FZF_DEFAULT_OPTS_FILE`, `SKIM_DEFAULT_OPTIONS`, `SKIM_OPTIONS_FILE`) are ignored so they cannot override search ranking.
+
+### Prompt filters
+
+Filtering is off by default. To hide herdr-core messages and prompts that start with `[agent:reviewer`, `[agent:implementer` or `[loop `, for example, add these settings to `pi-history.json`:
+
+```json
+{
+  "filters": {
+    "multiplexers": ["herdr-core"],
+    "patterns": ["^\\[agent:(reviewer|implementer)\\b", "^\\[loop "]
+  }
+}
+```
+
+The `herdr-core` preset recognises whole `<hc>…</hc>` messages: tagged reports, delegated tasks and parent notifications. It can't identify untagged messages (for example, with `notes = false`). Legacy `herdr` and `rex` paste raw text and have no preset. If your workflow uses a prefix, match it with `patterns` instead.
+
+Write patterns without `/…/` delimiters or flags, doubling backslashes in JSON. Use `^` to match only at the start. Patterns see the prompt as recalled, including `/skill:name arguments` rather than the expanded skill body. Custom patterns run off the UI thread, so you can still type or cancel while a slow pattern runs. Invalid entries are reported and skipped individually.
+
+A match in either list hides the prompt in both scopes before it counts toward `recordLimit` or reaches the matcher. Session files are unchanged. Remove the rule and run `/reload` to show those prompts again, even in cached or ended `--no-session` sessions.
 
 ## Development
 

@@ -34,6 +34,23 @@ describe("loading a large history", () => {
 	/** Far above the 5 ms between keys, and far below the stall of parsing the whole history at once (about 300 ms). */
 	const PROMPT_KEY_LATENCY_MS = 100;
 
+	test("keeps handling keys even while custom patterns test a single large prompt", async (t) => {
+		const h = useHarness(t);
+		// Several linear scans of the same prompt: yielding only between records isn't enough.
+		const patterns = Array.from({ length: 48 }, (_, i) => `^x+${i}$`);
+		h.writeConfig({ filters: { patterns: [...patterns, "^x+$"] } });
+		await h.start();
+		h.livePrompt("keep", minutesAfterT0(1));
+		h.livePrompt("x".repeat(4 * 1024 * 1024), minutesAfterT0(2));
+
+		const { longestWaitMs, typedWhileLoading } = await typeWhileLoading(h);
+		t.diagnostic(`custom patterns: max key wait ${longestWaitMs.toFixed(3)} ms; ${typedWhileLoading} keys typed while loading`);
+		assert.ok(longestWaitMs < PROMPT_KEY_LATENCY_MS, `a key waited ${longestWaitMs.toFixed(0)} ms during filtering`);
+		assert.ok(typedWhileLoading > 0);
+		h.press(Keys.clearLine);
+		await h.waitFor(() => h.modalList()[0] === "› keep", "the surviving prompt");
+	});
+
 	test("keeps handling keys and editing the query while records are read, parsed and ordered", async (t) => {
 		const h = useHarness(t);
 		// 100,000 prompts, about 50 MB, in shuffled time order, so ordering them is real work too.

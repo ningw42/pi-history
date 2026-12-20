@@ -1,6 +1,7 @@
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { loadConfig } from "./config.ts";
 import { type ConfiguredParts, installEditorIntegration } from "./editor-integration.ts";
+import { createPromptFilter } from "./history-filter.ts";
 import { createHistorySource, rememberEndingSession, sessionContextOf } from "./history-source.ts";
 import { createMatcher } from "./matcher.ts";
 
@@ -22,7 +23,7 @@ export default function piHistory(pi: ExtensionAPI): void {
 		});
 		const { config, problem } = loadConfig(getAgentDir());
 		configured = {
-			historySource: createHistorySource({ recordLimit: config.recordLimit }),
+			historySource: createHistorySource({ recordLimit: config.recordLimit, exclude: createPromptFilter(config.filters) }),
 			matcher: createMatcher({ name: config.matcher, command: config.matcherCommand }),
 			searchKey: config.searchKey,
 		};
