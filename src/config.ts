@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { KeyId } from "@earendil-works/pi-tui";
+import { type FilterConfig, MULTIPLEXER_PRESETS, type MultiplexerPreset } from "./history-filter.ts";
 import { isKeyId } from "./key-syntax.ts";
 import { MATCHER_NAMES, type MatcherName } from "./matcher.ts";
 
@@ -17,6 +18,7 @@ export interface Config {
 	searchKey: KeyId;
 	/** How many unique records, newest first, a scope holds at most. */
 	recordLimit: number;
+	filters: FilterConfig;
 }
 
 export interface LoadedConfig {
@@ -64,6 +66,16 @@ export function loadConfig(agentDir: string): LoadedConfig {
 		: { config, problem: `pi-history: invalid settings in ${path}: ${problems.join("; ")}.` };
 }
 
+function choices(names: readonly string[]): string {
+	return names.map((name) => JSON.stringify(name)).join(" or ");
+}
+
+function reportUnknown(file: object, settings: object, problems: string[], prefix = ""): void {
+	for (const name of Object.keys(file)) {
+		if (!Object.hasOwn(settings, name)) problems.push(`${JSON.stringify(prefix + name)} is not a setting, ignored`);
+	}
+}
+
 /** The settings in `file`, each replaced by its default when absent or invalid; problems are appended. */
 function settingsFrom(file: Record<string, unknown>, agentDir: string, problems: string[]): Config {
 	const setting = <T>(name: keyof Config, accept: (value: unknown) => T | undefined, requirement: string, fallback: T): T => {
@@ -77,7 +89,7 @@ function settingsFrom(file: Record<string, unknown>, agentDir: string, problems:
 	const matcher = setting(
 		"matcher",
 		(value) => MATCHER_NAMES.find((name) => name === value),
-		`must be ${MATCHER_NAMES.map((name) => JSON.stringify(name)).join(" or ")}`,
+		`must be ${choices(MATCHER_NAMES)}`,
 		DEFAULT_MATCHER,
 	);
 	const config: Config = {
@@ -95,11 +107,48 @@ function settingsFrom(file: Record<string, unknown>, agentDir: string, problems:
 			"must be a positive integer",
 			DEFAULT_RECORD_LIMIT,
 		),
+		filters: setting("filters", (value) => filtersFrom(value, problems), "must be a JSON object", { multiplexers: [], patterns: [] }),
 	};
-	for (const name of Object.keys(file)) {
-		if (!Object.hasOwn(config, name)) problems.push(`${JSON.stringify(name)} is not a setting, ignored`);
-	}
+	reportUnknown(file, config, problems);
 	return config;
+}
+
+/** Validate entries independently; keep only plain strings in the effective configuration. */
+function filtersFrom(value: unknown, problems: string[]): FilterConfig | undefined {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const lists = value as Record<string, unknown>;
+	const list = (name: keyof FilterConfig): unknown[] => {
+		if (!Object.hasOwn(lists, name)) return [];
+		const items = lists[name];
+		if (Array.isArray(items)) return items;
+		problems.push(`"filters.${name}" must be an array, using []`);
+		return [];
+	};
+
+	const multiplexers = new Set<MultiplexerPreset>();
+	for (const [i, item] of list("multiplexers").entries()) {
+		const preset = MULTIPLEXER_PRESETS.find((name) => name === item);
+		if (preset !== undefined) multiplexers.add(preset);
+		else problems.push(`"filters.multiplexers[${i}]" must be ${choices(MULTIPLEXER_PRESETS)}, ignored`);
+	}
+
+	const patterns = new Set<string>();
+	for (const [i, item] of list("patterns").entries()) {
+		if (typeof item !== "string" || item === "") {
+			problems.push(`"filters.patterns[${i}]" must be a non-empty string, ignored`);
+			continue;
+		}
+		if (patterns.has(item)) continue;
+		try {
+			new RegExp(item);
+			patterns.add(item);
+		} catch (error) {
+			problems.push(`"filters.patterns[${i}]" is invalid (${errorMessage(error)}), ignored`);
+		}
+	}
+	const filters = { multiplexers: [...multiplexers], patterns: [...patterns] };
+	reportUnknown(lists, filters, problems, "filters.");
+	return filters;
 }
 
 /**
